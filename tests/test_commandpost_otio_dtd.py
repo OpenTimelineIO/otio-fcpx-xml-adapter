@@ -657,3 +657,99 @@ def test_shared_asset_is_marked_for_video_and_audio():
     assert assets[0].get("hasVideo") == "1"
     assert assets[0].get("hasAudio") == "1"
     assert_dtd_valid(xml_string)
+
+
+SAMPLE_DIR = Path(__file__).resolve().parent / "sample_data"
+
+
+def _timelines(obj):
+    if isinstance(obj, otio.schema.Timeline):
+        return [obj]
+    return list(obj.find_children(descended_from_type=otio.schema.Timeline))
+
+
+def _primary_video(timeline):
+    return next(
+        (track for track in timeline.tracks if track.kind == otio.schema.TrackKind.Video),
+        None,
+    )
+
+
+def _gap_count(track):
+    return sum(isinstance(item, otio.schema.Gap) for item in track)
+
+
+def _direct_spine_gaps(xml_string):
+    root = ET.fromstring(xml_string)
+    return [
+        sum(child.tag == "gap" for child in list(sequence.find("./spine") or []))
+        for sequence in root.findall(".//sequence")
+        if sequence.find("./spine") is not None
+    ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "item_counts"),
+    (
+        ("fcpx_project.fcpxml", (20,)),
+        ("fcpx_event.fcpxml", (20, 20)),
+        ("fcpx_library.fcpxml", (20, 20)),
+        ("puma_director_selects.v1.8.fcpxml", (65,)),
+    ),
+)
+def test_roundtrip_does_not_invent_primary_gaps(filename, item_counts):
+    path = SAMPLE_DIR / filename
+    original_xml = path.read_text(encoding="utf-8")
+    version = ET.fromstring(original_xml).get("version")
+    original = read_from_string(original_xml)
+    original_tracks = [track for track in (_primary_video(timeline) for timeline in _timelines(original)) if track is not None]
+    assert tuple(len(list(track)) for track in original_tracks) == item_counts
+    original_gaps = tuple(_gap_count(track) for track in original_tracks)
+    original_durations = tuple(track.duration().to_seconds() for track in original_tracks)
+
+    rewritten = write_to_string(original, fcpxml_version=version)
+    roundtrip = read_from_string(rewritten)
+    roundtrip_tracks = [track for track in (_primary_video(timeline) for timeline in _timelines(roundtrip)) if track is not None]
+    assert tuple(len(list(track)) for track in roundtrip_tracks) == item_counts
+    assert tuple(_gap_count(track) for track in roundtrip_tracks) == original_gaps
+    for before, after in zip(original_durations, (track.duration().to_seconds() for track in roundtrip_tracks)):
+        assert abs(after - before) < 1e-4
+    # FCP stores some gaps as timing holes. The writer emits one <gap> per OTIO
+    # gap, so a fabricated timeline gap would push a spine past that count.
+    assert max(_direct_spine_gaps(rewritten) or [0]) <= max(original_gaps)
+
+
+def test_multiclip_audio_past_the_primary_end_extends_the_spine():
+    rate = 24
+    video = _external_clip("V1", rate=rate, frames=48)
+    audio = _audio_track(
+        _gap(120, rate),
+        _external_clip("A1", rate=rate, frames=48),
+        _external_clip("A2", rate=rate, frames=48),
+    )
+    xml_string = write_to_string(_timeline("PastEndMulti", _video_track(video), audio))
+    spine = _primary_spine(xml_string)
+    _assert_primary_contiguous(spine)
+    picture = spine.find("./clip[@name='V1']")
+    assert picture is not None
+    assert picture.find("./spine") is None
+    assert _fcpx_seconds(picture.get("duration")) == 2
+    anchor = next(child for child in spine if child.tag == "gap" and child.find("./spine") is not None)
+    assert _fcpx_seconds(anchor.get("offset")) == 5
+    nested = anchor.find("./spine")
+    assert nested.get("lane") == "-1"
+    assert _fcpx_seconds(nested.get("offset")) == 0
+    assert [child.get("name") for child in nested if child.tag == "clip"] == ["A1", "A2"]
+    sequence = ET.fromstring(xml_string).find(".//sequence")
+    assert _fcpx_seconds(sequence.get("duration")) == 9
+
+    roundtrip = _first_timeline(read_from_string(xml_string))
+    heard = next(track for track in roundtrip.tracks if track.kind == otio.schema.TrackKind.Audio)
+    assert isinstance(heard[0], otio.schema.Gap)
+    assert [item.name for item in heard[1:]] == ["A1", "A2"]
+    assert [round(item.duration().to_seconds(), 3) for item in heard] == [5.0, 2.0, 2.0]
+    picture_track = next(track for track in roundtrip.tracks if track.kind == otio.schema.TrackKind.Video)
+    assert picture_track[0].name == "V1"
+    assert abs(picture_track[0].duration().to_seconds() - 2.0) < 0.02
+    assert abs(roundtrip.duration().to_seconds() - 9.0) < 0.02
+    assert_dtd_valid(xml_string)

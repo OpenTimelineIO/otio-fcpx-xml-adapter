@@ -1968,6 +1968,7 @@ class FcpxOtio:
         self.effect_ids = {}
         self.media_ids = {}
         self.text_style_id_count = 0
+        self._primary_gap_synthesized = False
 
     def to_xml(self):
         if isinstance(self.input_otio, otio.schema.Timeline):
@@ -2143,6 +2144,8 @@ class FcpxOtio:
     def _append_tracks_to_spine(self, stack, spine_element, default_format_id):
         video_tracks = [track for track in stack if track.kind == otio.schema.TrackKind.Video]
         audio_tracks = [track for track in stack if track.kind == otio.schema.TrackKind.Audio]
+        synthesized_before = self._primary_gap_synthesized
+        self._primary_gap_synthesized = False
 
         if video_tracks:
             self._append_track_items(video_tracks[0], spine_element, 0, default_format_id)
@@ -2154,7 +2157,12 @@ class FcpxOtio:
             self._append_track_items(audio_tracks[0], spine_element, 0, default_format_id)
             for index, track in enumerate(audio_tracks[1:], 1):
                 self._append_track_items(track, spine_element, -index, default_format_id)
-        self._close_primary_spine_holes(spine_element, default_format_id)
+        # Hole bridging rewrites preserved offsets. Only do it after this spine
+        # actually synthesized a primary gap; a nested sync-clip spine keeps its own flag.
+        synthesized_here = self._primary_gap_synthesized
+        self._primary_gap_synthesized = synthesized_before
+        if synthesized_here:
+            self._close_primary_spine_holes(spine_element, default_format_id)
 
     def _append_track_items(self, track, spine_element, lane_id, default_format_id):
         items = list(track)
@@ -2224,7 +2232,10 @@ class FcpxOtio:
             default_format_id,
         )
         if parent_element is None:
-            parent_element = self._find_fallback_parent_element(
+            # A multi-clip segment past the primary storyline extends that spine,
+            # matching _anchor_item. Fallback is only for a zero-duration item
+            # sitting on the anchor, which the half-open range search misses.
+            parent_element = self._zero_duration_edge_parent(
                 spine_element,
                 anchor_start,
                 default_format_id,
@@ -2272,6 +2283,23 @@ class FcpxOtio:
             segment[0],
         )
         return self._track_item_start(track, anchor_item)
+
+    def _zero_duration_edge_parent(self, spine_element, absolute_start, default_format_id):
+        candidate = self._find_fallback_parent_element(
+            spine_element,
+            absolute_start,
+            default_format_id,
+        )
+        if candidate is None:
+            return None
+        item_rate = self._element_rate(candidate, default_format_id)
+        offset = to_rational_time(candidate.get("offset", "0s"), item_rate)
+        duration = to_rational_time(candidate.get("duration", "0s"), item_rate)
+        if duration.value != 0:
+            return None
+        if abs(_time_seconds(offset) - _time_seconds(absolute_start)) > 1e-9:
+            return None
+        return candidate
 
     def _find_fallback_parent_element(self, spine_element, absolute_start, default_format_id):
         fallback = None
@@ -2461,6 +2489,7 @@ class FcpxOtio:
                 insert_at = index
                 break
         spine_element.insert(insert_at, gap_element)
+        self._primary_gap_synthesized = True
         return gap_element
 
     def _primary_story_items(self, spine_element):
@@ -2496,9 +2525,9 @@ class FcpxOtio:
                 continue
             if offset > cursor:
                 holes.append((cursor, offset - cursor, child))
-            end = offset + max(duration, Fraction(0, 1))
-            if end > cursor:
-                cursor = end
+            # Preserved metadata offsets can sit behind the serial cursor.
+            # Still consume this item's duration so the next clip is not a hole.
+            cursor = max(offset, cursor) + max(duration, Fraction(0, 1))
         for start, duration, before in reversed(holes):
             if duration <= 0:
                 continue
