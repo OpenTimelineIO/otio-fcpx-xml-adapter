@@ -298,6 +298,18 @@ def _time_seconds(rational_time):
     return float(rational_time.value) / rate
 
 
+def _rational_fraction(rational_time):
+    """Exact seconds as a Fraction, so a transition pre-roll does not drift."""
+
+    if rational_time is None:
+        return Fraction(0, 1)
+    rate = getattr(rational_time, "rate", None) or DEFAULT_FRAME_RATE
+    value = getattr(rational_time, "value", 0) or 0
+    if rate == 0:
+        return Fraction(0, 1)
+    return Fraction(value) / Fraction(rate)
+
+
 def _seconds_to_rational_time(seconds, rate):
     rate_value = float(rate or DEFAULT_FRAME_RATE)
     if rate_value <= 0:
@@ -2138,7 +2150,13 @@ class FcpxOtio:
         sequence_element = cElementTree.Element("sequence", sequence_attrs)
         spine = cElementTree.SubElement(sequence_element, "spine")
         self._append_tracks_to_spine(stack, spine, format_id)
-        self._attach_stack_markers(stack, spine, format_id)
+        # Markers may insert a gap on this spine. Don't leave that flag set for
+        # the sequence that is still building the enclosing storyline.
+        synthesized_before = self._primary_gap_synthesized
+        try:
+            self._attach_stack_markers(stack, spine, format_id)
+        finally:
+            self._primary_gap_synthesized = synthesized_before
         return sequence_element
 
     def _append_tracks_to_spine(self, stack, spine_element, default_format_id):
@@ -2226,6 +2244,10 @@ class FcpxOtio:
         default_format_id,
     ):
         anchor_start = self._segment_anchor_time(track, segment)
+        # A leading transition's in-offset is before 0s. Clamp before the parent
+        # search so that pre-roll cannot become a negative primary gap.
+        if _rational_fraction(anchor_start) < 0:
+            anchor_start = otio.opentime.RationalTime(0, anchor_start.rate or DEFAULT_FRAME_RATE)
         parent_element = self._find_parent_element(
             spine_element,
             anchor_start,
@@ -2242,14 +2264,18 @@ class FcpxOtio:
             )
 
         if parent_element is None:
-            start, end = self._segment_bounds(track, segment)
+            end = self._segment_bounds(track, segment)[1]
+            # Anchor on the first real clip, not the transition pre-roll, so a
+            # fade that reaches back into V1 does not overlap the primary item.
+            gap_start = anchor_start
+            gap_span = max(Fraction(0, 1), _rational_fraction(end) - _rational_fraction(gap_start))
             duration = _seconds_to_rational_time(
-                max(0.0, _time_seconds(end) - _time_seconds(start)),
-                start.rate or DEFAULT_FRAME_RATE,
+                float(gap_span),
+                gap_start.rate or DEFAULT_FRAME_RATE,
             )
             parent_element = self._insert_primary_gap(
                 spine_element,
-                start,
+                gap_start,
                 duration,
                 default_format_id,
             )
@@ -2453,6 +2479,20 @@ class FcpxOtio:
 
     def _insert_primary_gap(self, spine_element, start, duration, default_format_id):
         rate = start.rate or DEFAULT_FRAME_RATE
+        start_fraction = _rational_fraction(start)
+        duration_fraction = _rational_fraction(duration)
+        if start_fraction < 0:
+            duration_fraction += start_fraction
+            start = otio.opentime.RationalTime(0, rate)
+            if duration_fraction <= 0:
+                existing = self._find_parent_element(spine_element, start, default_format_id)
+                if existing is not None:
+                    return existing
+                duration_fraction = Fraction(1, 1) / Fraction(rate)
+            duration = otio.opentime.RationalTime(
+                float(duration_fraction * Fraction(rate)),
+                rate,
+            )
         start_seconds = _time_seconds(start)
         end_seconds = start_seconds + max(_time_seconds(duration), 1.0 / float(rate))
         for child in spine_element:

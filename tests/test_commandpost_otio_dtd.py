@@ -753,3 +753,150 @@ def test_multiclip_audio_past_the_primary_end_extends_the_spine():
     assert abs(picture_track[0].duration().to_seconds() - 2.0) < 0.02
     assert abs(roundtrip.duration().to_seconds() - 9.0) < 0.02
     assert_dtd_valid(xml_string)
+
+
+def _negative_primary_offsets(xml_string):
+    root = ET.fromstring(xml_string)
+    found = []
+    for sequence in root.findall(".//sequence"):
+        spine = sequence.find("./spine")
+        if spine is None:
+            continue
+        for child in list(spine):
+            if child.get("lane") is not None:
+                continue
+            offset = child.get("offset", "0s")
+            if offset.startswith("-"):
+                found.append(offset)
+    return found
+
+
+def _roundtrip_xml(path):
+    original_xml = path.read_text(encoding="utf-8")
+    version = ET.fromstring(original_xml).get("version")
+    original = read_from_string(original_xml)
+    rewritten = write_to_string(original, fcpxml_version=version)
+    return original, rewritten, read_from_string(rewritten)
+
+
+def test_pause_fest_roundtrip_keeps_primary_duration():
+    path = SAMPLE_DIR / "pause_fest_2020.v1.8.fcpxml"
+    original, rewritten, roundtrip = _roundtrip_xml(path)
+    before = _primary_video(_timelines(original)[0])
+    after = _primary_video(_timelines(roundtrip)[0])
+    assert len(list(before)) == 5
+    assert _gap_count(before) == 0
+    assert abs(before.duration().to_seconds() - 75.84) < 1e-4
+    assert len(list(after)) == 5
+    assert _gap_count(after) == 0
+    assert abs(after.duration().to_seconds() - 75.84) < 1e-4
+    assert _negative_primary_offsets(rewritten) == []
+
+
+def test_rebooted_roundtrip_keeps_five_spine_gaps():
+    path = SAMPLE_DIR / "rebooted_edit_1.v1.8.fcpxml"
+    original, rewritten, roundtrip = _roundtrip_xml(path)
+    before = _primary_video(_timelines(original)[0])
+    after = _primary_video(_timelines(roundtrip)[0])
+    assert _gap_count(before) == 5
+    assert abs(before.duration().to_seconds() - 824.2643) < 1e-4
+    # A 1s negative gap was the regression. Ignore sub-frame dust from rate conversion.
+    substantial = [
+        item for item in after
+        if isinstance(item, otio.schema.Gap) and item.duration().to_seconds() > 1e-3
+    ]
+    assert len(substantial) == 5
+    assert abs(after.duration().to_seconds() - 824.2643) < 1e-4
+    assert _negative_primary_offsets(rewritten) == []
+
+
+def test_bullfrog_roundtrip_keeps_scramble_timelines():
+    path = SAMPLE_DIR / "LNFJ10754_Bullfrog_4Cyte_v1.11.fcpxml"
+    original, rewritten, roundtrip = _roundtrip_xml(path)
+    before_timelines = _timelines(original)
+    after_timelines = _timelines(roundtrip)
+    for index in (6, 26):
+        before = _primary_video(before_timelines[index])
+        after = _primary_video(after_timelines[index])
+        assert len(list(before)) == 9
+        assert abs(before.duration().to_seconds() - 61.36) < 1e-4
+        assert len(list(after)) == 9
+        assert abs(after.duration().to_seconds() - 61.36) < 1e-4
+    assert _negative_primary_offsets(rewritten) == []
+
+
+def test_leading_secondary_transition_does_not_shift_the_primary():
+    rate = 24
+    video = _external_clip("V1", rate=rate, frames=48)
+    audio = _audio_track(
+        _transition(rate, 12),
+        _external_clip("A1", rate=rate, frames=48),
+    )
+    xml_string = write_to_string(_timeline("LeadSecondary", _video_track(video), audio))
+    spine = _primary_spine(xml_string)
+    assert _negative_primary_offsets(xml_string) == []
+    assert spine.find("./gap") is None
+    assert _fcpx_seconds(spine.find("./clip[@name='V1']").get("offset")) == 0
+    assert _fcpx_seconds(spine.find("./clip[@name='V1']").get("duration")) == 2
+    assert spine.find("./clip[@name='V1']/spine") is not None
+    roundtrip = _first_timeline(read_from_string(xml_string))
+    picture = next(track for track in roundtrip.tracks if track.kind == otio.schema.TrackKind.Video)
+    assert len(list(picture)) == 1
+    assert abs(picture.duration().to_seconds() - 2.0) < 0.02
+    assert_dtd_valid(xml_string)
+
+
+def test_past_end_leading_transition_does_not_overlap_primary():
+    rate = 24
+    video = _external_clip("V1", rate=rate, frames=115)
+    audio = _audio_track(
+        _gap(120, rate),
+        _transition(rate, 12),
+        _external_clip("A1", rate=rate, frames=48),
+        _external_clip("A2", rate=rate, frames=48),
+    )
+    xml_string = write_to_string(_timeline("PastEndFade", _video_track(video), audio))
+    spine = _primary_spine(xml_string)
+    _assert_primary_contiguous(spine)
+    assert _negative_primary_offsets(xml_string) == []
+    picture = spine.find("./clip[@name='V1']")
+    picture_end = _fcpx_seconds(picture.get("offset")) + _fcpx_seconds(picture.get("duration"))
+    assert picture_end == Fraction(115, 24)
+    anchor = next(child for child in spine if child.tag == "gap" and child.find("./spine") is not None)
+    assert _fcpx_seconds(anchor.get("offset")) >= picture_end
+    roundtrip = _first_timeline(read_from_string(xml_string))
+    picture_track = next(track for track in roundtrip.tracks if track.kind == otio.schema.TrackKind.Video)
+    assert picture_track[0].name == "V1"
+    assert abs(picture_track[0].duration().to_seconds() - (115 / 24)) < 0.02
+    heard = next(track for track in roundtrip.tracks if track.kind == otio.schema.TrackKind.Audio)
+    assert any(isinstance(item, otio.schema.Transition) for item in heard)
+    assert [item.name for item in heard if isinstance(item, otio.schema.Clip)] == ["A1", "A2"]
+    assert abs(heard.duration().to_seconds() - 9.0) < 0.05
+    assert_dtd_valid(xml_string)
+
+
+def test_nested_marker_does_not_leak_a_primary_gap():
+    rate = 24
+    compound = otio.schema.Stack(
+        name="EmptyMarkedCompound",
+        source_range=_range(0, 0, rate),
+    )
+    compound.metadata["fcpx"] = {
+        "container": "ref-clip",
+        "story": {"attrs": {"name": "EmptyMarkedCompound", "offset": "3600s"}},
+        "media": {"attrs": {"name": "EmptyMarkedCompound"}},
+    }
+    compound.markers.append(_marker("Inner", 0, 0, rate))
+    timeline = _timeline(
+        "MarkerLeak",
+        _video_track(compound, _external_clip("AfterCompound", rate=rate, frames=48)),
+    )
+    timeline.metadata["fcpx"] = {"sequence": {"attrs": {"tcStart": "3600s", "tcFormat": "NDF"}}}
+    xml_string = write_to_string(timeline)
+    outer = ET.fromstring(xml_string).find("./project/sequence/spine")
+    assert outer is not None
+    assert [child.tag for child in list(outer)] == ["ref-clip", "clip"]
+    assert outer.find("./gap") is None
+    assert _negative_primary_offsets(xml_string) == []
+    assert outer.find("./ref-clip").get("offset") == "3600s"
+    assert_dtd_valid(xml_string)
