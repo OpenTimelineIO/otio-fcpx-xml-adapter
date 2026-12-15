@@ -1069,6 +1069,14 @@ def test_sample_corpus_roundtrip_does_not_add_new_validation_errors(fixture_path
     roundtrip = read_fcpx_string(xml_string)
     assert roundtrip is not None
 
+    negative_offsets = [
+        child.get("offset")
+        for sequence in ET.fromstring(xml_string).findall(".//sequence")
+        for child in list(sequence.find("./spine") or [])
+        if child.get("lane") is None and (child.get("offset") or "").startswith("-")
+    ]
+    assert negative_offsets == []
+
     roundtrip_errors = validation_errors_for_string(xml_string, version)
     regressions = {
         message: count - original_errors[message]
