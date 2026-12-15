@@ -1052,3 +1052,94 @@ def test_relative_target_urls_are_kept_relative():
     assert urls["Nested"] == "media/shot.mov"
     assert urls["Parent"] == "../media/parent shot.mov"
     assert_dtd_valid(xml_string)
+
+
+def _connected_transition_document(picture_start, anchored):
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.14">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p24" frameDuration="100/2400s" width="1920" height="1080"/>
+        <asset id="r2" name="Picture" start="0s" duration="7200s" hasVideo="1" format="r1">
+            <media-rep kind="original-media" src="file:///tmp/picture.mov"/>
+        </asset>
+        <asset id="r3" name="Sound" start="0s" duration="7200s" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+            <media-rep kind="original-media" src="file:///tmp/sound.wav"/>
+        </asset>
+        <effect id="r4" name="Audio Crossfade" uid="FFAudioTransition"/>
+    </resources>
+    <library>
+        <event name="Event">
+            <project name="Abutting">
+                <sequence format="r1" duration="10s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+                    <spine>
+                        <asset-clip ref="r2" name="Picture" offset="0s" start="{start}" duration="10s" format="r1">
+                            {anchored}
+                        </asset-clip>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>
+""".format(start=picture_start, anchored=anchored)
+
+
+ABUTTING_TRANSITION_CASES = (
+    (
+        "1f-i",
+        "3600s",
+        """
+        <spine lane="-1" offset="3600s">
+            <asset-clip ref="r3" name="A" offset="0s" duration="2s" srcEnable="audio"/>
+            <transition name="Audio Crossfade" offset="3/2s" duration="1s">
+                <filter-audio ref="r4" name="Audio Crossfade"/>
+            </transition>
+        </spine>
+        <asset-clip ref="r3" name="B" lane="-1" offset="3602s" duration="2s" srcEnable="audio"/>
+        """,
+    ),
+    (
+        "1f-ii",
+        "0s",
+        """
+        <spine lane="-1" offset="5s">
+            <asset-clip ref="r3" name="A" offset="0s" duration="2s" srcEnable="audio"/>
+            <transition name="Audio Crossfade" offset="3/2s" duration="1s">
+                <filter-audio ref="r4" name="Audio Crossfade"/>
+            </transition>
+        </spine>
+        <asset-clip ref="r3" name="B" lane="-1" offset="7s" duration="2s" srcEnable="audio"/>
+        """,
+    ),
+    (
+        "1f-iii",
+        "0s",
+        """
+        <spine lane="-1" offset="0s">
+            <asset-clip ref="r3" name="A" offset="0s" duration="2s" srcEnable="audio"/>
+            <transition name="Audio Crossfade" offset="3/2s" duration="1s">
+                <filter-audio ref="r4" name="Audio Crossfade"/>
+            </transition>
+        </spine>
+        <spine lane="-1" offset="2s">
+            <asset-clip ref="r3" name="B" offset="0s" duration="2s" srcEnable="audio"/>
+        </spine>
+        """,
+    ),
+)
+
+
+@pytest.mark.parametrize(("case_name", "picture_start", "anchored"), ABUTTING_TRANSITION_CASES)
+def test_abutting_spine_keeps_transition_offset(case_name, picture_start, anchored):
+    del case_name
+    source = read_from_string(_connected_transition_document(picture_start, anchored))
+    documents = []
+    for _ in range(2):
+        xml_string = write_to_string(source)
+        transitions = ET.fromstring(xml_string).findall(".//transition")
+        assert len(transitions) == 1
+        assert transitions[0].get("offset") == "3/2s"
+        documents.append(xml_string)
+        source = read_from_string(xml_string)
+    assert_dtd_valid(*documents)
