@@ -128,11 +128,19 @@ def _xmllint(xml_string, version="1.14"):
         temp_path.unlink(missing_ok=True)
 
 
-def assert_dtd_valid(xml_string, version="1.14"):
-    result = _xmllint(xml_string, version)
-    if result is None:
-        return
-    assert result.returncode == 0, result.stderr
+def assert_dtd_valid(*xml_strings, version="1.14"):
+    """Validate each document last, after a test's semantic assertions.
+
+    Skips visibly when xmllint or the DTD is missing. Call it only once all
+    other assertions in the test have run.
+    """
+
+    if not _xmllint_available(version):
+        pytest.skip("xmllint or FCPXML DTD unavailable for DTD validation")
+    for xml_string in xml_strings:
+        result = _xmllint(xml_string, version)
+        assert result is not None
+        assert result.returncode == 0, result.stderr
 
 
 def _fcpx_seconds(value):
@@ -191,6 +199,7 @@ def test_integer_24_keeps_existing_frame_duration_string():
 
 
 def test_legacy_2398_and_4795_keys_still_resolve():
+    documents = []
     for rate, frame_duration, token in (
         (23.98, "1001/24000s", "2398"),
         (47.95, "1001/48000s", "4795"),
@@ -200,7 +209,8 @@ def test_legacy_2398_and_4795_keys_still_resolve():
         format_element = ET.fromstring(xml_string).find("./resources/format")
         assert format_element.get("frameDuration") == frame_duration
         assert format_element.get("name") == "FFVideoFormat1080p{}".format(token)
-        assert_dtd_valid(xml_string)
+        documents.append(xml_string)
+    assert_dtd_valid(*documents)
 
 
 def test_posix_target_url_is_percent_encoded_and_uris_are_left_alone():
@@ -505,6 +515,7 @@ def test_probed_frame_size_keeps_real_dimensions_and_rate_token():
         (b"3840x2160\n", 30000 / 1001, "FFVideoFormat3840x2160p2997", "1001/30000s", "3840", "2160"),
         (b"1280x720\n", 25, "FFVideoFormat1280x720p25", "1/25s", "1280", "720"),
     )
+    documents = []
     for payload, rate, name, frame_duration, width, height in cases:
         with mock.patch("os.path.exists", return_value=True), mock.patch(
             "subprocess.check_output", return_value=payload
@@ -517,7 +528,8 @@ def test_probed_frame_size_keeps_real_dimensions_and_rate_token():
         assert format_element.get("width") == width
         assert format_element.get("height") == height
         assert "29.97002997002997" not in format_element.get("name")
-        assert_dtd_valid(xml_string)
+        documents.append(xml_string)
+    assert_dtd_valid(*documents)
 
 
 def test_v13_adjust_color_orders_before_markers_and_filters():
@@ -571,7 +583,7 @@ def test_v13_adjust_color_orders_before_markers_and_filters():
     xml_string = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(
         fcpxml, encoding="unicode"
     )
-    assert_dtd_valid(xml_string, "1.3")
+    assert_dtd_valid(xml_string, version="1.3")
 
 
 def test_xml_noncharacters_are_stripped():
@@ -610,7 +622,6 @@ def test_boundary_transition_offset_is_clamped_to_zero():
     transition = _primary_spine(xml_string).find("./transition")
     assert transition is not None
     assert _fcpx_seconds(transition.get("offset")) == 0
-    assert_dtd_valid(xml_string)
 
     video = _external_clip("V", frames=96)
     connected = write_to_string(
@@ -623,7 +634,7 @@ def test_boundary_transition_offset_is_clamped_to_zero():
     connected_transition = ET.fromstring(connected).find(".//transition")
     assert connected_transition is not None
     assert _fcpx_seconds(connected_transition.get("offset")) >= 0
-    assert_dtd_valid(connected)
+    assert_dtd_valid(xml_string, connected)
 
 
 def test_file_uris_with_one_slash_or_spaces_are_normalized():
@@ -899,4 +910,145 @@ def test_nested_marker_does_not_leak_a_primary_gap():
     assert outer.find("./gap") is None
     assert _negative_primary_offsets(xml_string) == []
     assert outer.find("./ref-clip").get("offset") == "3600s"
+    assert_dtd_valid(xml_string)
+
+
+SPLIT_SPINE_FCPXML = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.14">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p24" frameDuration="100/2400s" width="1920" height="1080"/>
+        <asset id="r2" name="Picture" start="0s" duration="20s" hasVideo="1" format="r1">
+            <media-rep kind="original-media" src="file:///tmp/picture.mov"/>
+        </asset>
+        <asset id="r3" name="Sound" start="0s" duration="20s" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+            <media-rep kind="original-media" src="file:///tmp/sound.wav"/>
+        </asset>
+        <effect id="r4" name="Audio Crossfade" uid="FFAudioTransition"/>
+    </resources>
+    <library>
+        <event name="Event">
+            <project name="SplitSpine">
+                <sequence format="r1" duration="10s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+                    <spine>
+                        <asset-clip ref="r2" name="Picture" offset="0s" duration="10s" format="r1">
+                            <spine lane="-1" offset="0s">
+                                <asset-clip ref="r3" name="A" offset="0s" duration="2s" srcEnable="audio"/>
+                                <gap name="Gap" offset="2s" start="0s" duration="3s"/>
+                                <asset-clip ref="r3" name="B" offset="5s" duration="2s" srcEnable="audio"/>
+                                <transition name="Audio Crossfade" offset="13/2s" duration="1s">
+                                    <filter-audio ref="r4" name="Audio Crossfade"/>
+                                </transition>
+                                <asset-clip ref="r3" name="C" offset="7s" duration="2s" srcEnable="audio"/>
+                            </spine>
+                        </asset-clip>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>
+"""
+
+
+def _lane_spines(xml_string):
+    return ET.fromstring(xml_string).findall(".//sequence/spine/*/spine[@lane]")
+
+
+def _story_starts(track):
+    return [
+        (type(item).__name__, item.name, round(track.range_of_child(item).start_time.to_seconds(), 3))
+        for item in track
+    ]
+
+
+def test_split_spine_rebases_preserved_transition_offsets():
+    source = read_from_string(SPLIT_SPINE_FCPXML)
+    documents = []
+    for _ in range(2):
+        xml_string = write_to_string(source)
+        picture = _primary_spine(xml_string).find("./clip[@name='Picture']")
+        lone = picture.find("./clip[@name='A']")
+        assert lone.get("lane") == "-1"
+        assert _fcpx_seconds(lone.get("offset")) == 0
+        spines = _lane_spines(xml_string)
+        assert len(spines) == 1
+        segment = spines[0]
+        assert _fcpx_seconds(segment.get("offset")) == 5
+        assert [(child.tag, child.get("name")) for child in segment] == [
+            ("clip", "B"),
+            ("transition", "Audio Crossfade"),
+            ("clip", "C"),
+        ]
+        assert _fcpx_seconds(segment.find("./clip[@name='B']").get("offset")) == 0
+        assert _fcpx_seconds(segment.find("./transition").get("offset")) == Fraction(3, 2)
+        assert _fcpx_seconds(segment.find("./clip[@name='C']").get("offset")) == 2
+        assert _negative_primary_offsets(xml_string) == []
+        documents.append(xml_string)
+
+        source = read_from_string(xml_string)
+        heard = next(
+            track
+            for track in _first_timeline(source).tracks
+            if track.kind == otio.schema.TrackKind.Audio
+        )
+        starts = _story_starts(heard)
+        assert ("Clip", "B", 5.0) in starts
+        assert ("Transition", "Audio Crossfade", 6.5) in starts
+        assert ("Clip", "C", 7.0) in starts
+        assert [name for kind, name, _ in starts if kind == "Clip"] == ["A", "B", "C"]
+    first, second = (
+        ET.tostring(ET.fromstring(document).find(".//sequence"), encoding="unicode")
+        for document in documents
+    )
+    assert first == second
+    assert_dtd_valid(*documents)
+
+
+def test_compound_stack_marker_is_written_once_across_roundtrips():
+    rate = 24
+    inner = otio.schema.Track(name="Inner", kind=otio.schema.TrackKind.Video)
+    inner.append(_external_clip("Inner", rate=rate, frames=96, url="file:///tmp/inner.mov"))
+    compound = otio.schema.Stack(name="Compound", source_range=_range(0, 96, rate))
+    compound.append(inner)
+    compound.markers.append(_marker("Only", 24, 0, rate))
+    obj = _timeline("CompoundMarker", _video_track(compound))
+
+    documents = []
+    for _ in range(3):
+        xml_string = write_to_string(obj)
+        root = ET.fromstring(xml_string)
+        markers = root.findall(".//marker")
+        assert [marker.get("value") for marker in markers] == ["Only"]
+        assert len(root.findall(".//sequence/spine/ref-clip/marker")) == 1
+        assert root.find("./resources/media/sequence/spine//marker") is None
+        documents.append(xml_string)
+        obj = read_from_string(xml_string)
+    assert_dtd_valid(*documents)
+
+
+def test_relative_target_urls_are_kept_relative():
+    nested = _external_clip("Nested", url="media/shot.mov")
+    parent = _external_clip("Parent", url="../media/parent shot.mov")
+    absolute = _external_clip("Absolute", url="/Volumes/Fixture/media/shot.mov")
+    xml_string = write_to_string(
+        _timeline("Relative", _video_track(nested, parent, absolute))
+    )
+    sources = [
+        element.get("src")
+        for element in ET.fromstring(xml_string).findall("./resources/asset/media-rep")
+    ]
+    assert "media/shot.mov" in sources
+    assert "../media/parent shot.mov" in sources
+    assert "file:///Volumes/Fixture/media/shot.mov" in sources
+    assert not any(source.startswith("file:///media") for source in sources)
+    assert not any(source.startswith("file:///..") for source in sources)
+
+    roundtrip = _first_timeline(read_from_string(xml_string))
+    urls = {
+        clip.name: clip.media_reference.target_url
+        for clip in roundtrip.find_clips()
+    }
+    assert urls["Nested"] == "media/shot.mov"
+    assert urls["Parent"] == "../media/parent shot.mov"
     assert_dtd_valid(xml_string)

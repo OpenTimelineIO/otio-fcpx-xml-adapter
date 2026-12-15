@@ -266,8 +266,10 @@ def _normalize_file_uri(value):
 def _fcpx_media_src(target_url, fallback_name="media"):
     """Return an FCP ``src`` value.
 
-    POSIX paths and ``file:`` URIs become percent-encoded ``file:///`` URIs.
-    ``http(s)://`` values are left unchanged, including any spaces.
+    Absolute POSIX paths and ``file:`` URIs become percent-encoded
+    ``file:///`` URIs. Relative paths and other URLs, including
+    ``http(s)://`` with spaces, are left unchanged so they keep pointing at
+    the same media.
     """
 
     safe_name = _xml_text(fallback_name).strip() or "media"
@@ -280,13 +282,10 @@ def _fcpx_media_src(target_url, fallback_name="media"):
     lowered = value.lower()
     if lowered.startswith("file:"):
         return _xml_text(_normalize_file_uri(value))
-    if lowered.startswith(("http://", "https://")):
-        return _xml_text(value)
     path = os.path.expanduser(value) if value.startswith("~") else value
-    encoded = quote(path, safe="/")
-    if encoded.startswith("/"):
-        return "file://" + encoded
-    return "file:///" + encoded
+    if not path.startswith("/"):
+        return _xml_text(value)
+    return "file://" + quote(path, safe="/")
 
 
 def _time_seconds(rational_time):
@@ -2150,6 +2149,9 @@ class FcpxOtio:
         sequence_element = cElementTree.Element("sequence", sequence_attrs)
         spine = cElementTree.SubElement(sequence_element, "spine")
         self._append_tracks_to_spine(stack, spine, format_id)
+        if timeline is None:
+            # A compound stack's markers are written on its <ref-clip>.
+            return sequence_element
         # Markers may insert a gap on this spine. Don't leave that flag set for
         # the sequence that is still building the enclosing storyline.
         synthesized_before = self._primary_gap_synthesized
@@ -2361,9 +2363,19 @@ class FcpxOtio:
                 .get("attrs", {})
                 .get("offset")
             )
-            if preserved_offset:
+            if preserved_offset and not local_to_anchor:
                 item_element.set("offset", _nonnegative_fcpx_time(preserved_offset))
                 return
+            if preserved_offset:
+                rebased = self._rebased_transition_offset(
+                    track,
+                    item,
+                    preserved_offset,
+                    anchor_start,
+                )
+                if rebased is not None:
+                    item_element.set("offset", rebased)
+                    return
 
         absolute_start = self._track_item_start(track, item)
         if isinstance(item, otio.schema.Transition) and absolute_start < anchor_start:
@@ -2381,6 +2393,49 @@ class FcpxOtio:
             parent_element,
             default_format_id,
         )
+
+    def _rebased_transition_offset(self, track, transition, preserved_offset, anchor_start):
+        """Move a preserved spine offset onto a segment spine timed from ``anchor_start``.
+
+        The preserved value is local to the spine it was read from. A neighbouring
+        clip from that spine carries its own preserved offset, which gives the
+        spine origin on the timeline. Returns None when no neighbour has one.
+        """
+
+        items = list(track)
+        index = next((i for i, child in enumerate(items) if child is transition), None)
+        if index is None:
+            return None
+        neighbours = []
+        for run in (items[index + 1:], list(reversed(items[:index]))):
+            for neighbour in run:
+                if isinstance(neighbour, otio.schema.Gap):
+                    break
+                neighbours.append(neighbour)
+        for neighbour in neighbours:
+            if isinstance(neighbour, otio.schema.Transition):
+                continue
+            neighbour_offset = (
+                neighbour.metadata.get(META_NAMESPACE, {})
+                .get("story", {})
+                .get("attrs", {})
+                .get("offset")
+            )
+            if not neighbour_offset:
+                continue
+            try:
+                spine_origin = (
+                    _rational_fraction(self._track_item_start(track, neighbour))
+                    - _to_fraction_seconds(neighbour_offset)
+                )
+                preserved = _to_fraction_seconds(preserved_offset)
+            except (ValueError, ZeroDivisionError):
+                return None
+            rebased = preserved + spine_origin - _rational_fraction(anchor_start)
+            if abs(rebased - preserved) <= Fraction(1, 1000000):
+                return _nonnegative_fcpx_time(preserved_offset)
+            return _fraction_to_fcpx_time(rebased)
+        return None
 
     def _find_parent_element(self, spine_element, absolute_start, default_format_id):
         for item in spine_element:
